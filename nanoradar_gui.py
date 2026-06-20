@@ -42,7 +42,7 @@ class VnaWorker(QtCore.QObject):
     """
 
     connected = Signal(dict)            # device info dict
-    swept = Signal(object, object)      # frequencies (Hz), s11 (complex)
+    swept = Signal(object, object, object)   # freqs (Hz), s11, s21 (complex)
     stopped = Signal()                  # sweep loop has exited
     error = Signal(str)
     log = Signal(str)
@@ -116,8 +116,9 @@ class VnaWorker(QtCore.QObject):
         )
         try:
             while self._running:
-                s11, _s21, freqs = self.vna.sweep()
-                self.swept.emit(np.asarray(freqs), np.asarray(s11))
+                s11, s21, freqs = self.vna.sweep()
+                self.swept.emit(np.asarray(freqs),
+                                np.asarray(s11), np.asarray(s21))
         except Exception as exc:                              # noqa: BLE001
             self.error.emit(f"Sweep error: {exc}")
         finally:
@@ -171,7 +172,9 @@ class VnaWorker(QtCore.QObject):
 # device's reported values on connect).
 DEFAULT_POINTS = (101, 11, 51, 201, 301, 501, 1023)
 POWER_DESCS = ("Maximum", "3dB attenuation", "6dB attenuation", "9dB attenuation")
-TDR_MAX_RANGE_M = 3.0   # only show the TDR out to here
+RANGE_OPTIONS = (1.0, 2.0, 5.0, 10.0)   # selectable max TDR range (m)
+DEFAULT_RANGE_M = 5.0
+DEFAULT_DB_FLOOR = -60                   # bottom of the fixed dB scale
 
 
 class MainWindow(QtWidgets.QMainWindow):
@@ -193,6 +196,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         # Chirp filter table (None if the .npz is missing).
         self.chirp_f_hz, self.chirp_H = tdr.load_chirp_filter()
+        self._db_floor_val = DEFAULT_DB_FLOOR   # current dB-scale floor
 
         # Calibration state.
         self._cal_busy = False          # a SOL step / apply is in flight
@@ -339,6 +343,10 @@ class MainWindow(QtWidgets.QMainWindow):
         tdr_box = QtWidgets.QGroupBox("TDR")
         tform = QtWidgets.QFormLayout(tdr_box)
 
+        # S11 (monostatic) vs S21 (bistatic) source for the TDR.
+        self.param_combo = QtWidgets.QComboBox()
+        self.param_combo.addItems(("S11", "S21"))
+
         self.res_spin = QtWidgets.QDoubleSpinBox()
         self.res_spin.setRange(0.1, 100.0)       # cm
         self.res_spin.setDecimals(2)
@@ -348,6 +356,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self.res_spin.valueChanged.connect(self._update_fpad_label)
 
         self.fpad_lbl = QtWidgets.QLabel()
+
+        # Max displayed range.
+        self.range_combo = QtWidgets.QComboBox()
+        for r in RANGE_OPTIONS:
+            self.range_combo.addItem(f"{r:g} m", r)
+        self.range_combo.setCurrentIndex(RANGE_OPTIONS.index(DEFAULT_RANGE_M))
+        self.range_combo.currentIndexChanged.connect(self._apply_range)
+
+        # Fixed dB scale floor (rounded to a multiple of 5 on entry).
+        self.db_floor_edit = QtWidgets.QLineEdit(str(DEFAULT_DB_FLOOR))
+        self.db_floor_edit.setMaximumWidth(70)
+        self.db_floor_edit.editingFinished.connect(self._apply_db_floor)
 
         # Chirp filter: optional toggle (|H|^2 weighting). Disabled if no table.
         self.chirp_btn = QtWidgets.QPushButton("Chirp filter")
@@ -362,8 +382,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.smooth_btn.setEnabled(False)
         self.smooth_btn.setToolTip("Reserved for a smoothing filter (TBD)")
 
+        tform.addRow("Parameter", self.param_combo)
         tform.addRow("Resolution", self.res_spin)
         tform.addRow("Padding", self.fpad_lbl)
+        tform.addRow("Max range", self.range_combo)
+        tform.addRow("dB floor", self.db_floor_edit)
         tform.addRow(self.chirp_btn)
         tform.addRow(self.smooth_btn)
         v.addWidget(tdr_box)
@@ -409,17 +432,19 @@ class MainWindow(QtWidgets.QMainWindow):
         self.s11_plot.vb.sigResized.connect(self._sync_phase_view)
 
         # --- Bottom: TDR (round-trip range) ---
-        self.tdr_plot = glw.addPlot(row=1, col=0, title="TDR")
+        self.tdr_plot = glw.addPlot(row=1, col=0,
+                                    title=f"TDR — {self.param_combo.currentText()}")
         self.tdr_plot.showGrid(x=True, y=True, alpha=0.3)
         self.tdr_plot.setLabel("bottom", "Range", units="m")
         self.tdr_plot.setLabel("left", "Envelope", units="dB")
         self.tdr_curve = self.tdr_plot.plot(pen=pg.mkPen("m", width=1.5))
-        self.tdr_plot.setXRange(0, TDR_MAX_RANGE_M, padding=0)
-        self.tdr_plot.setLimits(xMin=0, xMax=TDR_MAX_RANGE_M)
-        # Fixed envelope scale: -60..0 dB (0 dB = in-window peak), 10 dB ticks.
-        self.tdr_plot.setYRange(-60, 0, padding=0)
+        # Fixed dB scale (no autoscale during scans), 10 dB ticks.
         self.tdr_plot.enableAutoRange(axis="y", enable=False)
         self.tdr_plot.getAxis("left").setTickSpacing(10, 10)
+        self.param_combo.currentTextChanged.connect(
+            lambda t: self.tdr_plot.setTitle(f"TDR — {t}"))
+        self._apply_range()       # initial x-range / limits
+        self._apply_db_floor()    # initial y-range
 
         return glw
 
@@ -431,6 +456,27 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _update_fpad_label(self):
         self.fpad_lbl.setText(f"f_pad ≈ {self._fpad_hz() / 1e9:.2f} GHz")
+
+    def _max_range_m(self):
+        return float(self.range_combo.currentData())
+
+    def _apply_range(self):
+        m = self._max_range_m()
+        # Widen limits before setting the range, else growing the range is
+        # clamped back by the previous (smaller) limit.
+        self.tdr_plot.setLimits(xMin=0, xMax=m)
+        self.tdr_plot.setXRange(0, m, padding=0)
+
+    def _apply_db_floor(self):
+        try:
+            val = float(self.db_floor_edit.text())
+        except ValueError:
+            val = self._db_floor_val          # revert to last good value
+        val = int(round(val / 5.0)) * 5        # nearest multiple of 5
+        val = max(-120, min(-5, val))          # keep strictly below 0 dB
+        self._db_floor_val = val
+        self.db_floor_edit.setText(str(val))
+        self.tdr_plot.setYRange(val, 0, padding=0)
 
     def _sync_phase_view(self):
         """Keep the phase ViewBox aligned with the magnitude plot."""
@@ -542,30 +588,32 @@ class MainWindow(QtWidgets.QMainWindow):
         self._refresh_enabled()
         self._set_status("Ready.")
 
-    @Slot(object, object)
-    def _on_swept(self, freqs, s11):
+    @Slot(object, object, object)
+    def _on_swept(self, freqs, s11, s21):
         freqs_mhz = np.asarray(freqs, dtype=float) / 1e6
         s11 = np.asarray(s11)
         mag = np.abs(s11)
         mag_db = 20.0 * np.log10(np.where(mag > 0, mag, 1e-12))
         phase_deg = np.angle(s11, deg=True)        # wrapped to (-180, 180]
 
+        # Top graph always shows S11.
         self.mag_curve.setData(freqs_mhz, mag_db)
         self.phase_curve.setData(freqs_mhz, phase_deg)
 
-        # Bottom graph: TDR (round-trip range), using current settings.
+        # Bottom graph: TDR from the selected parameter (S11 or S21).
+        data = np.asarray(s21) if self.param_combo.currentText() == "S21" else s11
         rng, env = tdr.compute_tdr(
-            freqs, s11, self._fpad_hz(),
+            freqs, data, self._fpad_hz(),
             roundtrip=True,
             use_chirp=self.chirp_btn.isChecked(),
             chirp_f_hz=self.chirp_f_hz,
             chirp_H=self.chirp_H,
         )
         if env.size:
-            mask = rng <= TDR_MAX_RANGE_M
+            mask = rng <= self._max_range_m()
             r, e = rng[mask], env[mask]
             ref = e.max() if e.size and e.max() > 0 else 1.0
-            e_db = 20.0 * np.log10(np.clip(e / ref, 1e-4, None))  # 0 dB at peak
+            e_db = 20.0 * np.log10(np.clip(e / ref, 1e-7, None))  # 0 dB at peak
             self.tdr_curve.setData(r, e_db)
 
     @Slot()

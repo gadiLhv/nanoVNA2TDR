@@ -1,0 +1,8 @@
+.venv/
+.venv/*
+.settings/
+.settings/*
+.claude/*
+__pycache__/
+.project
+.pydevproject
